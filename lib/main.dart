@@ -1,11 +1,12 @@
-import 'dart:io';
 import 'dart:typed_data';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:path_provider/path_provider.dart';
+import 'package:file_selector/file_selector.dart';
+
+import 'save_png_native.dart' if (dart.library.js_interop) 'save_png_web.dart';
 
 const photoFolder = 'assets/';
 const defaultPhoto = '${photoFolder}Portrait1.jpg';
@@ -46,6 +47,8 @@ class _PortraitScreenState extends State<PortraitScreen> {
   bool loadingPhotos = true;
   List<String> photoPaths = [];
   String? selectedPhoto;
+  Uint8List? importedPhoto;
+  bool openingPhoto = false;
   String? photoListError;
 
   @override
@@ -68,9 +71,11 @@ class _PortraitScreenState extends State<PortraitScreen> {
       if (!mounted) return;
       setState(() {
         photoPaths = paths;
-        selectedPhoto = paths.contains(defaultPhoto)
-            ? defaultPhoto
-            : (paths.isEmpty ? null : paths.first);
+        if (importedPhoto == null) {
+          selectedPhoto = paths.contains(defaultPhoto)
+              ? defaultPhoto
+              : (paths.isEmpty ? null : paths.first);
+        }
         loadingPhotos = false;
       });
     } catch (error) {
@@ -86,9 +91,36 @@ class _PortraitScreenState extends State<PortraitScreen> {
   void _selectPhoto(String? path) {
     if (path == null || path == selectedPhoto || generating || saving) return;
 
+    _setPhoto(path: path);
+  }
+
+  Future<void> _openPhoto() async {
+    if (openingPhoto || generating || saving) return;
+    setState(() => openingPhoto = true);
+    try {
+      final file = await openFile(acceptedTypeGroups: const [
+        XTypeGroup(
+          label: 'Images',
+          extensions: ['jpg', 'jpeg', 'png', 'webp'],
+          uniformTypeIdentifiers: ['public.jpeg', 'public.png', 'org.webmproject.webp'],
+          mimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
+        ),
+      ]);
+      if (file == null) return;
+      final bytes = await file.readAsBytes();
+      if (mounted) _setPhoto(bytes: bytes);
+    } catch (error) {
+      showMessage('Could not open the photo: $error');
+    } finally {
+      if (mounted) setState(() => openingPhoto = false);
+    }
+  }
+
+  void _setPhoto({String? path, Uint8List? bytes}) {
     final previous = portrait;
     setState(() {
       selectedPhoto = path;
+      importedPhoto = bytes;
       showAscii = false;
       portrait = null;
     });
@@ -99,7 +131,8 @@ class _PortraitScreenState extends State<PortraitScreen> {
 
   Future<void> togglePortrait() async {
     final path = selectedPhoto;
-    if (path == null || generating || saving) return;
+    final imported = importedPhoto;
+    if ((path == null && imported == null) || openingPhoto || generating || saving) return;
 
     if (portrait != null) {
       setState(() => showAscii = !showAscii);
@@ -108,7 +141,8 @@ class _PortraitScreenState extends State<PortraitScreen> {
 
     setState(() => generating = true);
     try {
-      final result = await _makeColorPortrait(path);
+      final bytes = imported ?? await _loadAssetBytes(path!);
+      final result = await _makeColorPortrait(bytes);
       if (!mounted) {
         result.dispose();
         return;
@@ -135,19 +169,10 @@ class _PortraitScreenState extends State<PortraitScreen> {
       final png = await image.encodePng();
       if (png == null) throw StateError('Could not encode the PNG.');
 
-      final documents = await getApplicationDocumentsDirectory();
-      final folder = Directory('${documents.path}/Portraits');
-      await folder.create(recursive: true);
-
       final name = 'ascii_${DateTime.now().microsecondsSinceEpoch}.png';
-      final file = File('${folder.path}/$name');
-      await file.writeAsBytes(
-        png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes),
-        flush: true,
-      );
-
-      debugPrint('Saved portrait: ${file.path}');
-      showMessage('Saved to Documents/Portraits/$name');
+      final bytes = png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes);
+      final message = await savePng(bytes, name);
+      showMessage(message);
     } catch (error) {
       showMessage('Could not save the PNG: $error');
     } finally {
@@ -184,10 +209,16 @@ class _PortraitScreenState extends State<PortraitScreen> {
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           ),
           icon: Icon(showAscii ? Icons.photo_outlined : Icons.auto_awesome),
-          onPressed: selectedPhoto == null || generating || saving
+          onPressed: (selectedPhoto == null && importedPhoto == null) ||
+                  openingPhoto || generating || saving
               ? null : togglePortrait,
           label: Text(generating ? 'Generating…' :
               showAscii ? 'Original photo' : 'Generate color ASCII'),
+        ),
+        OutlinedButton.icon(
+          onPressed: openingPhoto || generating || saving ? null : _openPhoto,
+          icon: const Icon(Icons.photo_library_outlined, size: 17),
+          label: Text(openingPhoto ? 'Opening…' : 'Open photo'),
         ),
         if (showAscii) OutlinedButton.icon(
           style: OutlinedButton.styleFrom(
@@ -201,7 +232,7 @@ class _PortraitScreenState extends State<PortraitScreen> {
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           ),
           icon: const Icon(Icons.download),
-          onPressed: saving ? null : savePortrait,
+          onPressed: openingPhoto || saving ? null : savePortrait,
           label: Text(saving ? 'Saving…' : 'Save PNG'),
         ),
       ],
@@ -233,7 +264,7 @@ class _PortraitScreenState extends State<PortraitScreen> {
                 isDense: true,
                 borderRadius: BorderRadius.circular(12),
                 dropdownColor: const Color(0xFF18232D),
-                onChanged: generating || saving ? null : _selectPhoto,
+                onChanged: openingPhoto || generating || saving ? null : _selectPhoto,
                 items: [
                   for (final path in photoPaths)
                     DropdownMenuItem(
@@ -256,6 +287,7 @@ class _PortraitScreenState extends State<PortraitScreen> {
       backgroundColor: const Color(0xff101518),
       body: SafeArea(child: AnimatedPortrait(
         photoPath: generating ? null : selectedPhoto,
+        importedPhoto: generating ? null : importedPhoto,
         image: showAscii ? portrait?.glyphs : null,
         actions: actions,
       )),
@@ -270,11 +302,13 @@ class AnimatedPortrait extends StatefulWidget {
     super.key,
     required this.image,
     required this.photoPath,
+    required this.importedPhoto,
     required this.actions,
   });
 
   final ui.Image? image;
   final String? photoPath;
+  final Uint8List? importedPhoto;
   final Widget actions;
 
   @override
@@ -443,18 +477,21 @@ class _AnimatedPortraitState extends State<AnimatedPortrait>
 
     final fit = fill ? BoxFit.cover : BoxFit.contain;
     final path = widget.photoPath;
+    final imported = widget.importedPhoto;
+    Widget? preview;
+    if (imported != null || path != null) {
+      final ImageProvider provider =
+          imported != null ? MemoryImage(imported) : AssetImage(path!);
+      preview = Image(
+        image: provider,
+        fit: fit,
+        errorBuilder: (context, error, stackTrace) => const Center(
+          child: Text('Could not display this photo.'),
+        ),
+      );
+    }
     final content = image == null
-        ? SizedBox.expand(
-            child: path == null
-                ? null
-                : Image.asset(
-                    path,
-                    fit: fit,
-                    errorBuilder: (context, error, stackTrace) => const Center(
-                      child: Text('Could not display this photo.'),
-                    ),
-                  ),
-          )
+        ? SizedBox.expand(child: preview)
         : SizedBox.expand(child: FittedBox(
             fit: fit,
             child: MouseRegion(
@@ -830,12 +867,15 @@ ui.Rect _imageBounds(ui.Image image) => ui.Rect.fromLTWH(
   0, 0, image.width.toDouble(), image.height.toDouble(),
 );
 
-Future<_ColorPortrait> _makeColorPortrait(String path) async {
+Future<Uint8List> _loadAssetBytes(String path) async {
   final asset = await rootBundle.load(path);
-  final bytes = asset.buffer.asUint8List(
+  return asset.buffer.asUint8List(
     asset.offsetInBytes,
     asset.lengthInBytes,
   );
+}
+
+Future<_ColorPortrait> _makeColorPortrait(Uint8List bytes) async {
   final photoCodec = await ui.instantiateImageCodec(bytes);
   try {
     final photo = (await photoCodec.getNextFrame()).image;
